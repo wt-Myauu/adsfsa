@@ -1,5 +1,6 @@
 #include "threads/synch.h"
 #include <stdio.h>
+#include <stdint.h>                 /* uint64_t */
 #include "threads/interrupt.h"
 #include "threads/thread.h"
 
@@ -12,9 +13,10 @@ sema_init (struct semaphore *sema, unsigned value) {
   list_init (&sema->waiters);
 }
 
-/* waiters에서 thread 우선순위 비교 (내림차순: 큰게 먼저) */
+/* waiters에서 thread 우선순위 비교: 큰(priority 높은) 게 먼저 */
 static bool
-thread_pri_more (const struct list_elem *a, const struct list_elem *b, void *aux UNUSED) {
+thread_pri_more (const struct list_elem *a,
+                 const struct list_elem *b, void *aux UNUSED) {
   const struct thread *ta = list_entry (a, struct thread, elem);
   const struct thread *tb = list_entry (b, struct thread, elem);
   return ta->priority > tb->priority;
@@ -28,8 +30,9 @@ sema_down (struct semaphore *sema) {
 
   old_level = intr_disable ();
   while (sema->value == 0) {
-    /* 대기열을 priority 순서로 삽입 */
-    list_insert_ordered (&sema->waiters, &thread_current ()->elem, thread_pri_more, NULL);
+ 
+    list_insert_ordered (&sema->waiters, &thread_current ()->elem,
+                         thread_pri_more, NULL);
     thread_block ();
   }
   sema->value--;
@@ -60,10 +63,10 @@ sema_up (struct semaphore *sema) {
   ASSERT (sema != NULL);
 
   old_level = intr_disable ();
-  struct thread *unblocked = NULL;
 
+  struct thread *unblocked = NULL;
   if (!list_empty (&sema->waiters)) {
-    /* 안전을 위해 정렬 보장 후 최고 우선순위 pop */
+    /* 최고 우선순위가 앞에 오도록 보정 */
     list_sort (&sema->waiters, thread_pri_more, NULL);
     struct list_elem *e = list_pop_front (&sema->waiters);
     unblocked = list_entry (e, struct thread, elem);
@@ -71,15 +74,16 @@ sema_up (struct semaphore *sema) {
   }
   sema->value++;
 
-  /* 즉시 선점: 더 높은 우선순위가 깨어났다면 지금 양보 */
-  if (unblocked && unblocked->priority > thread_current ()->priority) {
-    if (intr_context ())
-      intr_yield_on_return ();
-    else
-      thread_yield ();
-  }
+  // 선점 필요 여부를 플래그로 저장(동률도 선점: >=)
+  bool need_yield =
+      (unblocked && unblocked->priority >= thread_current ()->priority);
 
   intr_set_level (old_level);
+
+  if (need_yield) {
+    if (intr_context ()) intr_yield_on_return ();
+    else                 thread_yield ();
+  }
 }
 
 /* -------------------- 락 -------------------- */
@@ -127,7 +131,37 @@ lock_held_by_current_thread (const struct lock *lock) {
   return lock->holder == thread_current ();
 }
 
-/* -------------------- 조건변수 -------------------- */
+
+
+
+static uint64_t cv_seqgen = 0;
+
+/* condvar에서 사용할 wait 노드 */
+struct semaphore_elem {
+  struct list_elem elem;      /* cond->waiters에 들어갈 elem */
+  struct semaphore semaphore; /* 각 wait용 세마포어(0) */
+  uint64_t seq;              
+};
+
+// 해당 waiter의 '현재' 최고 우선순위 (세마포어 waiters 맨 앞 스레드)
+static int
+semaelem_max_pri (const struct semaphore_elem *se) {
+  if (list_empty (&se->semaphore.waiters)) return PRI_MIN;
+  const struct thread *t =
+      list_entry (list_front (&se->semaphore.waiters), struct thread, elem);
+  return t->priority;
+}
+
+static bool
+semaelem_less (const struct list_elem *a,
+               const struct list_elem *b, void *aux UNUSED) {
+  const struct semaphore_elem *sa = list_entry (a, struct semaphore_elem, elem);
+  const struct semaphore_elem *sb = list_entry (b, struct semaphore_elem, elem);
+  int pa = semaelem_max_pri (sa);
+  int pb = semaelem_max_pri (sb);
+  if (pa != pb) return pa < pb;     
+  return sa->seq > sb->seq;         
+}
 
 void
 cond_init (struct condition *cond) {
@@ -135,59 +169,37 @@ cond_init (struct condition *cond) {
   list_init (&cond->waiters);
 }
 
-/* condvar에서 사용할 세마포어 엘리먼트 */
-struct semaphore_elem {
-  struct list_elem elem;      /* cond->waiters에 들어갈 elem */
-  struct semaphore semaphore; /* 각 wait용 세마포어 */
-};
-
-/* semaphore_elem의 최고 우선순위(내부 waiters의 맨 앞 스레드) */
-static int
-semaelem_max_pri (const struct semaphore_elem *se) {
-  if (list_empty (&se->semaphore.waiters)) return PRI_MIN;
-  const struct thread *t = list_entry (list_front (&se->semaphore.waiters), struct thread, elem);
-  return t->priority;
-}
-
-/* cond->waiters 정렬용 비교자: 내부 최고 우선순위 큰 게 먼저 */
-static bool
-semaelem_more (const struct list_elem *a, const struct list_elem *b, void *aux UNUSED) {
-  const struct semaphore_elem *sa = list_entry (a, struct semaphore_elem, elem);
-  const struct semaphore_elem *sb = list_entry (b, struct semaphore_elem, elem);
-  return semaelem_max_pri (sa) > semaelem_max_pri (sb);
-}
-
 void
 cond_wait (struct condition *cond, struct lock *lock) {
-  struct semaphore_elem waiter;
-
   ASSERT (cond != NULL);
   ASSERT (lock != NULL);
   ASSERT (!intr_context ());
   ASSERT (lock_held_by_current_thread (lock));
 
+  struct semaphore_elem waiter;
   sema_init (&waiter.semaphore, 0);
+  waiter.seq = cv_seqgen++;
 
-  /* cond->waiters에 priority 기준으로 삽입 */
-  list_insert_ordered (&cond->waiters, &waiter.elem, semaelem_more, NULL);
+
+  list_push_back (&cond->waiters, &waiter.elem);
 
   lock_release (lock);
-  sema_down (&waiter.semaphore);
+  sema_down (&waiter.semaphore); 
   lock_acquire (lock);
 }
 
 void
-cond_signal (struct condition *cond, struct lock *lock UNUSED) {
+cond_signal (struct condition *cond, struct lock *lock) {
   ASSERT (cond != NULL);
   ASSERT (lock != NULL);
   ASSERT (lock_held_by_current_thread (lock));
 
   if (!list_empty (&cond->waiters)) {
-    /* 내부 최고 우선순위가 가장 높은 waiter부터 깨움 */
-    list_sort (&cond->waiters, semaelem_more, NULL);
-    struct semaphore_elem *se =
-        list_entry (list_pop_front (&cond->waiters), struct semaphore_elem, elem);
-    sema_up (&se->semaphore);  /* 여기서 즉시 선점까지 처리 */
+
+    struct list_elem *maxe = list_max (&cond->waiters, semaelem_less, NULL);
+    list_remove (maxe);
+    struct semaphore_elem *se = list_entry (maxe, struct semaphore_elem, elem);
+    sema_up (&se->semaphore); 
   }
 }
 

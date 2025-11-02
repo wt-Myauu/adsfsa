@@ -89,10 +89,13 @@ struct thread
     uint8_t *stack;            /* Saved stack pointer. */
     int priority;              /* Priority. */
     struct list_elem allelem;  /* List element for all threads list. */
-    
-    // [추가] Sleep/Wakeup 및 Aging 구현에 필요한 멤버
+    int mlq_level;       /* 0(Q0), 1(Q1), 2(Q2) */
+    int mlq_age;         /* READY 대기 중 매 tick 증가, 20 되면 한 단계 승급 후 0 */
+    int mlq_time_left;   /* 현재 큐의 남은 타임슬라이스 (Q0=2, Q1=4, Q2=8) */
+
+    //  Sleep/Wakeup 및 Aging 구현에 필요한 멤버
     int64_t wakeup_tick;       /* When to wake up this thread. */
-    int age;                   /* [추가] Aging: time spent in ready queue. */
+    int age;                   /* Aging: time spent in ready queue. */
 
     /* Shared between thread.c and synch.c. */
     struct list_elem elem; /* List element. */
@@ -109,6 +112,8 @@ struct thread
 /* If false (default), use round-robin scheduler.
    If true, use multi-level feedback queue scheduler.
    Controlled by kernel command-line option "-o mlfqs". */
+
+   
 extern bool thread_mlfqs;
 
 void thread_init (void);
@@ -144,7 +149,7 @@ void thread_set_nice (int);
 int thread_get_recent_cpu (void);
 int thread_get_load_avg (void);
 
-// [추가] Timer-based Sleep/Wakeup 함수 선언
+// 추가 Timer-based Sleep/Wakeup 함수
 void thread_wakeup(int64_t current_tick);
 void thread_sleep(int64_t tick);
 int64_t get_next_tick_to_wakeup(void);

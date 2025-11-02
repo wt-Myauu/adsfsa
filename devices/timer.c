@@ -17,6 +17,7 @@
 #error TIMER_FREQ <= 1000 recommended
 #endif
 
+extern int highest_ready_pri;
 /* Number of timer ticks since OS booted. */
 static int64_t ticks;
 
@@ -173,11 +174,13 @@ timer_interrupt (struct intr_frame *args UNUSED)
 {
     ticks++;
     thread_tick ();
-
     
     if (get_next_tick_to_wakeup() <= ticks) {
       thread_wakeup(ticks); 
     }
+
+     if (highest_ready_pri > thread_current()->priority)
+        intr_yield_on_return();    // 인터럽트 반환 시 컨텍스트 스위치
 }
 
 /* Returns true if LOOPS iterations waits for more than one timer
